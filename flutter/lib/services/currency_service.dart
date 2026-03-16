@@ -1,25 +1,23 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:http/http.dart' as http;
 
-// ── open.er-api.com: free, no API key, supports ALL currency pairs directly ──
 const _openApi = 'https://open.er-api.com/v6/latest';
-const _frank   = 'https://api.frankfurter.app';
+const _frank = 'https://api.frankfurter.app';
 
 class CurrencyService {
   static const currencies = {
-    'USD': 'US Dollar',     'EUR': 'Euro',           'GBP': 'British Pound',
-    'JPY': 'Japanese Yen',  'INR': 'Indian Rupee',   'AUD': 'Australian Dollar',
-    'CAD': 'Canadian Dollar','CHF': 'Swiss Franc',   'CNY': 'Chinese Yuan',
-    'SGD': 'Singapore Dollar','HKD': 'Hong Kong Dollar','KRW': 'South Korean Won',
-    'MXN': 'Mexican Peso',  'BRL': 'Brazilian Real', 'NOK': 'Norwegian Krone',
-    'SEK': 'Swedish Krona', 'NZD': 'New Zealand Dollar','ZAR': 'South African Rand',
-    'THB': 'Thai Baht',     'DKK': 'Danish Krone',   'TRY': 'Turkish Lira',
-    'AED': 'UAE Dirham',    'SAR': 'Saudi Riyal',    'PKR': 'Pakistani Rupee',
+    'USD': 'US Dollar', 'EUR': 'Euro', 'GBP': 'British Pound',
+    'JPY': 'Japanese Yen', 'INR': 'Indian Rupee', 'AUD': 'Australian Dollar',
+    'CAD': 'Canadian Dollar', 'CHF': 'Swiss Franc', 'CNY': 'Chinese Yuan',
+    'SGD': 'Singapore Dollar', 'HKD': 'Hong Kong Dollar', 'KRW': 'South Korean Won',
+    'MXN': 'Mexican Peso', 'BRL': 'Brazilian Real', 'NOK': 'Norwegian Krone',
+    'SEK': 'Swedish Krona', 'NZD': 'New Zealand Dollar', 'ZAR': 'South African Rand',
+    'THB': 'Thai Baht', 'DKK': 'Danish Krone', 'TRY': 'Turkish Lira',
+    'AED': 'UAE Dirham', 'SAR': 'Saudi Riyal', 'PKR': 'Pakistani Rupee',
     'MYR': 'Malaysian Ringgit', 'IDR': 'Indonesian Rupiah',
   };
 
-  /// Convert using open.er-api.com — fetches all rates for [from] in one call.
-  /// Supports every currency pair directly — no EUR routing needed.
   static Future<ConversionResult?> convert({
     required String from,
     required String to,
@@ -28,15 +26,45 @@ class CurrencyService {
     if (from == to) {
       return ConversionResult(
         from: from, to: to, amount: amount,
-        converted: amount, rate: 1.0,
-        date: _today(),
+        converted: amount, rate: 1.0, date: _today(),
       );
     }
 
+    // Try using HttpClient directly (bypasses http package permission issues)
+    try {
+      final client = HttpClient();
+      client.connectionTimeout = const Duration(seconds: 15);
+      final uri = Uri.parse('$_openApi/$from');
+      final request = await client.getUrl(uri);
+      request.headers.set('Accept', 'application/json');
+      final response = await request.close();
+      final body = await response.transform(utf8.decoder).join();
+      client.close();
+
+      if (response.statusCode == 200) {
+        final data = jsonDecode(body) as Map<String, dynamic>;
+        if (data['result'] == 'success') {
+          final rates = data['rates'] as Map<String, dynamic>;
+          final rate = (rates[to] as num?)?.toDouble();
+          if (rate != null) {
+            return ConversionResult(
+              from: from, to: to, amount: amount,
+              converted: rate * amount, rate: rate,
+              date: (data['time_last_update_utc'] as String?)
+                      ?.substring(0, 10) ?? _today(),
+            );
+          }
+        }
+      }
+    } catch (e) {
+      // fall through to http package
+    }
+
+    // Fallback using http package
     try {
       final uri = Uri.parse('$_openApi/$from');
-      final res = await http.get(uri).timeout(const Duration(seconds: 15));
-
+      final res = await http.get(uri, headers: {'Accept': 'application/json'})
+          .timeout(const Duration(seconds: 15));
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
         if (data['result'] == 'success') {
@@ -46,27 +74,61 @@ class CurrencyService {
             return ConversionResult(
               from: from, to: to, amount: amount,
               converted: rate * amount, rate: rate,
-              date: (data['time_last_update_utc'] as String?)?.substring(0, 10) ?? _today(),
+              date: (data['time_last_update_utc'] as String?)
+                      ?.substring(0, 10) ?? _today(),
             );
           }
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      // fall through to frankfurter
+    }
 
-    return null;
+    // Last resort: frankfurter via EUR routing
+    try {
+      double amountInEur;
+      String date = _today();
+      if (from == 'EUR') {
+        amountInEur = amount;
+      } else {
+        final uri = Uri.parse('$_frank/latest')
+            .replace(queryParameters: {'from': from, 'to': 'EUR', 'amount': amount.toString()});
+        final r = await http.get(uri).timeout(const Duration(seconds: 15));
+        if (r.statusCode != 200) return null;
+        final d = jsonDecode(r.body);
+        amountInEur = (d['rates']['EUR'] as num).toDouble();
+        date = d['date'] as String;
+      }
+      double converted;
+      if (to == 'EUR') {
+        converted = amountInEur;
+      } else {
+        final uri2 = Uri.parse('$_frank/latest')
+            .replace(queryParameters: {'from': 'EUR', 'to': to, 'amount': amountInEur.toString()});
+        final r2 = await http.get(uri2).timeout(const Duration(seconds: 15));
+        if (r2.statusCode != 200) return null;
+        final d2 = jsonDecode(r2.body);
+        converted = (d2['rates'][to] as num).toDouble();
+        date = d2['date'] as String;
+      }
+      return ConversionResult(
+        from: from, to: to, amount: amount,
+        converted: converted, rate: converted / amount, date: date,
+      );
+    } catch (_) {
+      return null;
+    }
   }
 
-  /// History using Frankfurter — routes via EUR for cross pairs
   static Future<HistoryResult?> getHistory({
     required String from,
     required String to,
     required int days,
   }) async {
     try {
-      final end   = DateTime.now();
+      final end = DateTime.now();
       final start = end.subtract(Duration(days: days));
       final s = _fmtDate(start), e = _fmtDate(end);
-
       List<RatePoint> series;
 
       if (from == 'EUR' || to == 'EUR') {
@@ -85,15 +147,18 @@ class CurrencyService {
         }).toList();
       } else {
         final rs = await Future.wait([
-          http.get(Uri.parse('$_frank/$s..$e?from=$from&to=EUR')).timeout(const Duration(seconds: 20)),
-          http.get(Uri.parse('$_frank/$s..$e?from=EUR&to=$to')).timeout(const Duration(seconds: 20)),
+          http.get(Uri.parse('$_frank/$s..$e?from=$from&to=EUR'))
+              .timeout(const Duration(seconds: 20)),
+          http.get(Uri.parse('$_frank/$s..$e?from=EUR&to=$to'))
+              .timeout(const Duration(seconds: 20)),
         ]);
         if (rs[0].statusCode != 200 || rs[1].statusCode != 200) return null;
-        final r1 = (jsonDecode(rs[0].body)['rates'] as Map<String, dynamic>);
-        final r2 = (jsonDecode(rs[1].body)['rates'] as Map<String, dynamic>);
+        final r1 = jsonDecode(rs[0].body)['rates'] as Map<String, dynamic>;
+        final r2 = jsonDecode(rs[1].body)['rates'] as Map<String, dynamic>;
         final common = r1.keys.toSet().intersection(r2.keys.toSet()).toList()..sort();
         series = common.map((dt) {
-          final rate = (1.0 / (r1[dt]['EUR'] as num).toDouble()) * (r2[dt][to] as num).toDouble();
+          final rate = (1.0 / (r1[dt]['EUR'] as num).toDouble()) *
+              (r2[dt][to] as num).toDouble();
           return RatePoint(date: dt, rate: rate);
         }).toList();
       }
@@ -114,7 +179,7 @@ class CurrencyService {
 
   static String _today() => _fmtDate(DateTime.now());
   static String _fmtDate(DateTime d) =>
-      '${d.year}-${d.month.toString().padLeft(2,'0')}-${d.day.toString().padLeft(2,'0')}';
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
 }
 
 class ConversionResult {
